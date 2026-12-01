@@ -1879,7 +1879,7 @@
           onlinePresentation = { result, phase: publishScore ? "sending" : "noSend" };
           renderOnlinePresentation();
         }
-        setResultButtonsVisible(!publishScore);
+        setResultButtonsVisible(true);
         void loadRanking("best", view);
         void loadRanking("first", view);
         if (!publishScore) return;

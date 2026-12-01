@@ -1565,6 +1565,7 @@
           return forWrite ? undefined : null;
         }
       }
+
       function isKnownBestRecord(record) {
         if (!record || typeof record !== "object" || Array.isArray(record) ||
           !["win", "lose"].includes(record.status)) return false;
@@ -1580,7 +1581,6 @@
         return Object.keys(record).every(key => counters.includes(key) ||
           key === "status" || key === "score" || key === "savedAt");
       }
-
 
       function saveBest(record) {
         try {

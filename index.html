@@ -1554,13 +1554,32 @@
         return t("line", t("bestLocal"), `${formatSavedScore(score)} (${[resultLabel, t("wins", record.wins, record.losses), t("ties", record.sameCount), t("line", t("charges"), record.chargeCount)].join(" / ")})`);
       }
 
-      function getBest() {
+      function getBest(forWrite = false) {
         try {
           const raw = localStorage.getItem(BEST_KEY);
-          return raw ? JSON.parse(raw) : null;
+          if (raw === null) return null;
+          const record = JSON.parse(raw);
+          if (forWrite && !isKnownBestRecord(record)) return undefined;
+          return record;
         } catch {
-          return null;
+          return forWrite ? undefined : null;
         }
+      }
+
+      function isKnownBestRecord(record) {
+        if (!record || typeof record !== "object" || Array.isArray(record) ||
+          !["win", "lose"].includes(record.status)) return false;
+        const counters = ["wins", "losses", "sameCount", "chargeCount"];
+        for (const key of counters) {
+          if (Object.hasOwn(record, key) && !Number.isFinite(record[key])) return false;
+        }
+        const validScore = Object.hasOwn(record, "score")
+          ? (typeof record.score === "number" || (typeof record.score === "string" && record.score.trim() !== "")) &&
+            Number.isFinite(Number(record.score))
+          : counters.slice(0, 3).every(key => Object.hasOwn(record, key));
+        if (!validScore || (Object.hasOwn(record, "savedAt") && typeof record.savedAt !== "string")) return false;
+        return Object.keys(record).every(key => counters.includes(key) ||
+          key === "status" || key === "score" || key === "savedAt");
       }
 
       function saveBest(record) {
@@ -1602,8 +1621,9 @@
           score: result.score,
           savedAt: new Date().toISOString()
         };
-        const best = getBest();
-        if (isBetterRecord(record, best)) {
+        const best = getBest(true);
+        // Do not overwrite bytes we could not read or recognize.
+        if (best !== undefined && isBetterRecord(record, best)) {
           saveBest(record);
         }
       }
@@ -1619,7 +1639,8 @@
         bestBox.textContent = scoreText(best);
 
         if (!best) {
-          const hasRetire = localStorage.getItem(LAST_RETIRE_KEY) === "1";
+          let hasRetire = false;
+          try { hasRetire = localStorage.getItem(LAST_RETIRE_KEY) === "1"; } catch {}
           if (hasRetire) {
             bestBox.textContent = `${t("noBest")}\n${t("line", t("last"), t("retire"))}`;
           }

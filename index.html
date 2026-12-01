@@ -1847,10 +1847,19 @@
         data.phase = "loading";
         renderRanking(kind);
         const stillCurrent = () => rankingView === view && data.request === request && isCurrentResult(view.result);
+        let timer;
         try {
-          const { data: rows, error } = await getSupabaseClient().rpc(rankingKinds[kind].rpc, {
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          const query = getSupabaseClient().rpc(rankingKinds[kind].rpc, {
             p_game_slug: GAME_SLUG, p_limit: RANKING_LIMIT
           });
+          const read = controller && typeof query?.abortSignal === "function" ? query.abortSignal(controller.signal) : query;
+          const { data: rows, error } = typeof setTimeout === "function" ? await Promise.race([
+            read,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => { reject(new Error("Ranking read timed out")); controller?.abort(); }, 8000);
+            })
+          ]) : await read;
           if (!stillCurrent()) return;
           if (error) throw error;
           data.rows = normalizeRankingRows(rows).slice(0, RANKING_LIMIT);
@@ -1860,6 +1869,8 @@
           data.rows = [];
           data.phase = "error";
           data.retryVisible = true;
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
         renderRanking(kind);
       }

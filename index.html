@@ -1211,7 +1211,10 @@
         beginCountdown();
       }
 
+      let playCountdownEpoch = 0;
+
       function beginCountdown() {
+        const epoch = ++playCountdownEpoch;
         clearTimer();
         currentResult = null;
         scoreSubmitted = false;
@@ -1222,21 +1225,210 @@
         countdownNumber.textContent = counts[index];
 
         const tick = () => {
+          if (epoch !== playCountdownEpoch) return;
           index += 1;
           if (index < counts.length) {
             countdownNumber.textContent = counts[index];
             setTimer(tick, 1000);
             return;
           }
-          setTimer(startGame, 1000);
+          setTimer(() => {
+            if (epoch === playCountdownEpoch) startGame();
+          }, 1000);
         };
 
         setTimer(tick, 1000);
       }
 
-      function startGame() {
-      void import(/* @vite-ignore */ "https://chameleonjp-lab.github.io/chameleonjp_lab/play-start.js").then(module => module.recordPlayStart("juden_ga")).catch(() => {});
+      function createPlayStartHandoffForGame(win) {
+        const START_COUNT_SLUG = "juden_ga";
+        const keyPrefix = "juden_ga:play-start-handoff:v1:";
+        const sharedURL = "https://chameleonjp-lab.github.io/chameleonjp_lab/play-start.js";
+        const official = "https://chameleonjp-lab.github.io/juuden_ga/";
+        const pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+        
+        function createJuudenStartHandoff(win, {
+          enabled = win.location.origin + win.location.pathname.replace(/index\.html$/, "") === official,
+          now = Date.now,
+          load = attempt => import(/* @vite-ignore */ sharedURL + "?handoff=juden_ga-v1-" + attempt),
+        } = {}) {
+          if (!enabled) return {record() {}, flush() {}};
+          const memory = new Map();
+          const createdHere = new Set();
+          const observedOnDisk = new Set();
+          let module;
+          let task;
+          let timer;
+          let retryAt = 0;
+          let failures = 0;
+          let imports = 0;
+          let followup = false;
+          function report(code) {
+            try { win.dispatchEvent(new win.CustomEvent("juden_ga-count-warning", {detail:{code}})); } catch {}
+          }
+          function readReceipt(raw) {
+            if (raw === null) return null;
+            const parsed = JSON.parse(raw);
+            const startedAt = typeof parsed === "number" ? parsed : parsed?.startedAt;
+            if (!Number.isSafeInteger(startedAt) || startedAt < 0) throw new Error("Invalid start");
+            return {startedAt, legacyAttempted:parsed?.legacyAttempted === true};
+          }
+          function persist(id, receipt) {
+            try {
+              const serialized = JSON.stringify(receipt);
+              win.localStorage.setItem(keyPrefix + id, serialized);
+              if (win.localStorage.getItem(keyPrefix + id) !== serialized) return false;
+              observedOnDisk.add(id);
+              return true;
+            } catch { report("start_storage_write_failed"); }
+            return false;
+          }
+          function remember(id, receipt) {
+            const previous = memory.get(id);
+            observedOnDisk.add(id);
+            memory.set(id, {startedAt:previous?.startedAt ?? receipt.startedAt,
+              legacyAttempted:previous?.legacyAttempted === true || receipt.legacyAttempted});
+          }
+          function recover() {
+            try {
+              const storage = win.localStorage;
+              for (const key of Array.from({length:storage.length}, (_, pos) => storage.key(pos))) {
+                if (!key?.startsWith(keyPrefix)) continue;
+                const id = key.slice(keyPrefix.length);
+                try {
+                  const receipt = readReceipt(storage.getItem(key));
+                  if (pattern.test(id) && receipt) remember(id,receipt);
+                  else if (receipt) report("invalid_start_retained");
+                } catch { report("invalid_start_retained"); }
+              }
+            } catch { report("start_storage_read_failed"); }
+          }
+          function record(existing) {
+            let id = existing;
+            try { if (!id) id = win.crypto.randomUUID(); } catch {}
+            if (!pattern.test(id ?? "")) { report("start_uuid_unavailable"); return; }
+            let raw = null;
+            try { raw = win.localStorage.getItem(keyPrefix + id); }
+            catch { report("start_storage_read_failed"); }
+            try {
+              const receipt = readReceipt(raw);
+              if (receipt) remember(id,receipt);
+            } catch { report("invalid_start_retained"); return; }
+            if (!memory.has(id)) {
+              const receipt = {startedAt:now(), legacyAttempted:false};
+              createdHere.add(id);
+              memory.set(id,receipt);
+              persist(id,receipt);
+            }
+            void flush();
+          }
+          async function legacyOnce(module,id) {
+            const attempt = () => {
+              try {
+                const persisted = readReceipt(win.localStorage.getItem(keyPrefix + id));
+                if (persisted) remember(id,persisted);
+                else if (!createdHere.has(id)) return;
+              } catch { if (!createdHere.has(id)) return; }
+              const receipt = memory.get(id);
+              if (!receipt || receipt.legacyAttempted) return;
+              // Mark before invoking: if this tab closes between them, retain the
+              // original and wait for a version that can confirm durable ownership.
+              const legacyReceipt = {...receipt,legacyAttempted:true};
+              // An unrecorded owner marker could cross into batching after a reload.
+              if (!persist(id,legacyReceipt)) return;
+              memory.set(id,legacyReceipt);
+              return module.recordPlayStart(START_COUNT_SLUG,{id,mode:"default",startedAt:receipt.startedAt});
+            };
+            if (win.navigator.locks?.request)
+              await win.navigator.locks.request(keyPrefix+id,{ifAvailable:true},lock=>lock ? attempt() : undefined);
+            else if (createdHere.has(id)) await attempt();
+          }
+          function arm() {
+            if (memory.size && win.navigator.onLine !== false)
+              timer = win.setTimeout(flush, Math.max(1000, retryAt-now()));
+          }
+          function flush() {
+            if (task) { followup = true; return task; }
+            win.clearTimeout(timer);
+            recover();
+            if (!memory.size || win.navigator.onLine === false) return;
+            if (now() < retryAt) { arm(); return; }
+            task = (async () => {
+              module ??= await load(imports);
+              if (typeof module.recordPlayStart !== "function") throw new Error("Shared handoff export unavailable");
+              if (module.PLAY_START_DURABLE_HANDOFF !== 1) {
+                // A one-argument module allocates a different UUID; it cannot
+                // safely claim this receipt and must not send it.
+                if (module.recordPlayStart.length < 2)
+                  throw new Error("Shared stable UUID support unavailable");
+                for (const id of memory.keys()) {
+                  try { await legacyOnce(module,id); }
+                  catch { report("legacy_handoff_deferred"); }
+                }
+                throw new Error("Shared durable acknowledgement unavailable");
+              }
+              for (const id of memory.keys()) {
+                const handoff = async () => {
+                  try {
+                    const latest = readReceipt(win.localStorage.getItem(keyPrefix + id));
+                    if (latest) remember(id,latest);
+                    else if (observedOnDisk.has(id)) {
+                      // Another tab already transferred this durable game copy. Do
+                      // not submit stale memory with an outdated legacy-owner marker.
+                      memory.delete(id);
+                      createdHere.delete(id);
+                      observedOnDisk.delete(id);
+                      return;
+                    }
+                  } catch { report("start_storage_read_failed"); }
+                  const receipt = memory.get(id);
+                  if (!receipt) return;
+                  const request = {id,mode:"default",startedAt:receipt.startedAt};
+                  if (receipt.legacyAttempted) request.legacyOwned = true;
+                  if (await module.recordPlayStart(START_COUNT_SLUG,request) !== true)
+                    throw new Error("Shared durable acknowledgement unavailable");
+                  // Clear only this copy, after the shared code proved durable ownership.
+                  try { win.localStorage.removeItem(keyPrefix + id); }
+                  catch { report("start_storage_cleanup_failed"); }
+                  memory.delete(id);
+                  createdHere.delete(id);
+                  observedOnDisk.delete(id);
+                };
+                if (win.navigator.locks?.request)
+                  await win.navigator.locks.request(keyPrefix+id,{ifAvailable:true},lock=>lock ? handoff() : undefined);
+                else await handoff();
+              }
+              failures = 0;
+              retryAt = 0;
+            })().catch(() => {
+              failures=Math.min(6,failures+1);
+              retryAt=now()+Math.min(15*60_000,15_000*2**failures);
+              // A failed module load can stick to its URL in the browser module map.
+              // A new URL is attempted only after the backoff (never per game frame).
+              imports++;
+              module=undefined;
+              report("start_handoff_deferred");
+            }).finally(() => {
+              task=undefined;
+              if (followup) { followup=false; void flush(); }
+              else arm();
+            });
+            return task;
+          }
+          win.addEventListener("online", flush);
+          win.addEventListener("pageshow", flush);
+          win.addEventListener("pagehide", flush);
+          void flush();
+          return {record, flush};
+        }
+        return createJuudenStartHandoff(win);
+      }
 
+      const playStartHandoff = createPlayStartHandoffForGame(window);
+
+
+      function startGame() {
+        if (!countdownScreen.classList.contains("active")) return;
         clearTimer();
         cardId = 0;
         state = {
@@ -1246,6 +1438,7 @@
           losses: 0,
           sameCount: 0,
           chargeCount: 0,
+          playStartRecorded: false,
           resolvedRounds: 0,
           inOvertime: false,
           selectedCardId: null,
@@ -1284,10 +1477,13 @@
           messageBox.textContent = t("charge");
           chooseMasterCard();
           renderGame();
+          const chargingGame = state;
           setTimer(() => {
+            if (state !== chargingGame || state.finalStatus) return;
             state.locked = false;
             messageBox.textContent = t("pick");
             renderGame();
+            recordFirstPlayableTurn();
           }, 900);
           return;
         }
@@ -1295,6 +1491,13 @@
         chooseMasterCard();
         messageBox.textContent = t("pick");
         renderGame();
+        recordFirstPlayableTurn();
+      }
+
+      function recordFirstPlayableTurn() {
+        if (!state || state.locked || state.finalStatus || state.playStartRecorded) return;
+        state.playStartRecorded = true;
+        playStartHandoff.record();
       }
 
       function chooseMasterCard() {

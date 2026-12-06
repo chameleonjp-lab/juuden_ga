@@ -471,6 +471,8 @@
       font-weight: 800;
     }
 
+    #resultImageDownload[hidden] { display: none; }
+
     .result-title {
       margin: 0 0 12px;
       font-size: 28px;
@@ -884,6 +886,7 @@
 
         <div id="resultButtons" class="button-row">
           <button id="shareResultBtn" class="btn" type="button" data-text="shareX">Xでシェア</button>
+          <a id="resultImageDownload" class="btn" href="#" download="juuden-ga-result.png" hidden></a>
           <a id="resultRankingLink" class="btn" href="https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=juden_ga" target="_blank" rel="noopener noreferrer" data-text="labRanking">ランキング</a>
           <button id="restartBtn" class="btn primary" type="button" data-text="retry">再ゲーム</button>
           <button id="endBtn" class="btn" type="button" data-text="return">ゲーム終了（ホームへ戻る）</button>
@@ -1048,6 +1051,7 @@
         if (isCurrentResult(currentResult)) {
           renderResult();
           renderOnlinePresentation();
+          prepareResultImage();
           if (rankingView?.result === currentResult) {
             renderRanking("best");
             renderRanking("first");
@@ -1124,6 +1128,7 @@
 
       function showScreen(name) {
         if (name !== "result") {
+          clearResultImage();
           rankingView = null;
           onlinePresentation = null;
         }
@@ -1418,6 +1423,7 @@
         clearOnlineDisplays();
         renderResult();
         showScreen("result");
+        prepareResultImage();
         void handleOnlineResult(currentResult);
       }
 
@@ -1544,6 +1550,7 @@
         clearOnlineDisplays();
         renderResult();
         showScreen("result");
+        prepareResultImage();
         handleOnlineResult(currentResult);
       }
 
@@ -1809,6 +1816,7 @@
             <div>${escapeText(t("line", t("runs"), info.playCount !== null ? t("count", info.playCount) : t("pending")))}</div>
             ${messages.join("")}
           `;
+          prepareResultImage();
         } else {
           onlineStats.innerHTML = "";
         }
@@ -1961,6 +1969,155 @@
         ].filter(Boolean).join("\n");
       }
 
+      const resultImageDownload = $("resultImageDownload");
+      const resultImageSaveLabel = Object.freeze({
+        ja:"結果画像を保存",en:"Save result image",es:"Guardar imagen","pt-BR":"Salvar imagem",
+        "zh-Hans":"保存结果图片","zh-Hant":"儲存結果圖片",fr:"Enregistrer l’image",de:"Ergebnisbild speichern",
+        ko:"결과 이미지 저장",ru:"Сохранить изображение",it:"Salva immagine",id:"Simpan gambar hasil",
+        tr:"Sonuç görselini kaydet",vi:"Lưu ảnh kết quả",th:"บันทึกภาพผลการเล่น"
+      });
+      let preparedResultImage = null;
+      let resultImageGeneration = 0;
+      let sharingResult = null;
+
+      function clearResultImage() {
+        ++resultImageGeneration;
+        sharingResult = null;
+        if (preparedResultImage) URL.revokeObjectURL(preparedResultImage.url);
+        preparedResultImage = null;
+        resultImageDownload.hidden = true;
+        resultImageDownload.removeAttribute("href");
+      }
+
+      function makeResultImage() {
+        const title = resultTitle.textContent.trim();
+        const rows = Array.from(resultStats.children,row => [row.firstElementChild.textContent,row.lastElementChild.textContent]);
+        const score = rows.pop();
+        const artLines = resultAA.hidden ? [] : resultAA.textContent.split("\n");
+        const bestLabels = Array.from(onlineStats.querySelectorAll(".best-update"),element => element.textContent);
+        const confirmed = onlinePresentation?.result === currentResult ? onlinePresentation.info : null;
+        const onlineRows = confirmed ? [
+          [t("firstScore"),formatSavedScore(confirmed.firstScore)],
+          [t("best"),formatSavedScore(confirmed.bestScore)],
+          [t("runs"),t("count",confirmed.playCount)]
+        ] : [];
+        const onlineHeight = onlineRows.length ? 283 : 0;
+        const canvas = document.createElement("canvas");
+        const artSectionHeight = artLines.length ? 75 + 43*artLines.length : 0;
+        const mainHeight = 830 + bestLabels.length*51;
+        canvas.width = 1000;
+        canvas.height = mainHeight + artSectionHeight + onlineHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx || !score) return null;
+        const uiFont = getComputedStyle(document.body).fontFamily;
+        const artFont = getComputedStyle(resultAA).fontFamily;
+        const tint = currentResult.status === "win" ? "#74f28a" : currentResult.status === "lose" ? "#ff8c88" : "#f2d574";
+        const rounded = (x,y,w,h,r,fill,stroke) => {
+          ctx.beginPath();ctx.moveTo(x+r,y);
+          ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
+          ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);
+          ctx.closePath();ctx.fillStyle=fill;ctx.fill();
+          if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2;ctx.stroke();}
+        };
+        const text = (value,x,y,size,weight,color,max,align="center",family=uiFont) => {
+          ctx.font = weight + " " + size + "px " + family;
+          ctx.textAlign=align;ctx.fillStyle=color;ctx.fillText(value,x,y,max);
+        };
+        const gradient = ctx.createLinearGradient(0,0,940,canvas.height);
+        gradient.addColorStop(0,"#28373f");gradient.addColorStop(.43,"#101418");gradient.addColorStop(1,"#222b34");
+        ctx.fillStyle=gradient;ctx.fillRect(0,0,1000,canvas.height);
+        rounded(29,29,942,canvas.height-58,35,"#1b222a","#48535b");
+        rounded(453,67,89,43,9,"#182127",tint);
+        rounded(545,79,6,19,3,tint);
+        rounded(462,76,16,25,3,tint);
+        text(GAME_TITLE,500,188,67,930,"#f4f7fb",858);
+        text(t("you")+"  ×  "+t("master"),500,243,34,740,"#b8c2cc",800);
+        rounded(99,277,802,68,19,"#262e35",tint);
+        text(title,500,323,38,850,tint,730);
+        if(artLines.length) {
+          rounded(99,372,802,artSectionHeight-15,24,"#141b21","#39464f");
+          // Same AA string and font as the result, including Japanese/full-width
+          // spaces. Calculate a single left edge and a single scale for all rows.
+          let size = 36;
+          ctx.font = "400 " + size + "px " + artFont;
+          const widest = Math.max(...artLines.map(line=>ctx.measureText(line).width),1);
+          size = Math.min(size,Math.floor(742*size/widest));
+          ctx.font = "400 " + size + "px " + artFont;
+          const offset = 500-Math.max(...artLines.map(line=>ctx.measureText(line).width))/2;
+          artLines.forEach((line,i)=>text(line,offset,421+i*43,size,400,"#f4f7fb",750,"left",artFont));
+        }
+        const art = artSectionHeight;
+        text(score[0],500,404+art,29,760,"#b8c2cc",787);
+        text(score[1],500,495+art,84,930,tint,818);
+        bestLabels.forEach((label,i)=>{
+          rounded(141,516+art+i*51,718,42,15,"#203c2a","#386549");
+          text(label,500,547+art+i*51,26,760,"#a4ffc3",650);
+        });
+        const top = 545+art+bestLabels.length*51;
+        rounded(77,top,846,236,23,"#222b34","#3a4854");
+        rows.forEach(([label,value],i)=>{
+          const y=top+53+i*72;
+          text(label,108,y,33,760,"#b8c2cc",381,"left");
+          text(value,892,y,37,890,"#f4f7fb",383,"right");
+          if(i<rows.length-1){ctx.fillStyle="#3a4854";ctx.fillRect(110,y+22,780,2);}
+        });
+        if (onlineRows.length) {
+          const panelTop = top+254;
+          rounded(77,panelTop,846,265,23,"#192a24","#3d5a4d");
+          text(t("online"),109,panelTop+49,32,880,"#a4ffc3",765,"left");
+          onlineRows.forEach(([label,value],i)=>{
+            const y=panelTop+108+i*63;
+            text(label,109,y,31,740,"#b8c2cc",381,"left");
+            text(value,891,y,34,880,"#f4f7fb",385,"right");
+          });
+        }
+        return canvas;
+      }
+
+      function prepareResultImage() {
+        const pending = sharingResult;
+        clearResultImage();
+        if (pending && pending === currentResult) sharingResult = pending;
+        resultImageDownload.textContent = resultImageSaveLabel[locale];
+        if (!isCurrentResult(currentResult)) return;
+        const result = currentResult;
+        const generation = resultImageGeneration;
+        try {
+          makeResultImage()?.toBlob(blob => {
+            if (!blob || generation !== resultImageGeneration || !isCurrentResult(result)) return;
+            const url = URL.createObjectURL(blob);
+            let file;
+            try { file = new File([blob],"juuden-ga-result.png",{type:"image/png"}); } catch {}
+            preparedResultImage = {result,url,file};
+            resultImageDownload.href = url;
+            resultImageDownload.hidden = false;
+          },"image/png");
+        } catch {}
+      }
+
+      async function shareResultWithImage() {
+        const result = currentResult;
+        if (!isCurrentResult(result) || sharingResult === result) return;
+        const generation = resultImageGeneration;
+        const image = preparedResultImage?.result === result ? preparedResultImage : null;
+        const shareText = resultShareText();
+        const payload = {files:[image?.file],text:shareText.slice(0,-GAME_URL.length).trimEnd(),url:GAME_URL};
+        try {
+          if (image?.file && typeof navigator.share === "function" && navigator.canShare?.(payload) === true) {
+            sharingResult = result;
+            await navigator.share(payload);
+            return;
+          }
+        } catch (error) {
+          if (error?.name === "AbortError") return;
+        } finally {
+          if (sharingResult === result) sharingResult = null;
+        }
+        if (!isCurrentResult(result) || generation !== resultImageGeneration) return;
+        if (image) resultImageDownload.click();
+        void shareOnX(shareText);
+      }
+
       function gameShareText() {
         return [
           GAME_TITLE,
@@ -2041,7 +2198,7 @@
       });
 
       shareGameBtn.addEventListener("click", () => shareOnX(gameShareText()));
-      shareResultBtn.addEventListener("click", () => shareOnX(resultShareText()));
+      shareResultBtn.addEventListener("click", shareResultWithImage);
       bestRankingTab.addEventListener("click", () => setRankingTab("best"));
       firstRankingTab.addEventListener("click", () => setRankingTab("first"));
       $("bestRankingRetry").addEventListener("click", () => retryRanking("best"));

@@ -1343,15 +1343,28 @@
               await win.navigator.locks.request(keyPrefix+id,{ifAvailable:true},lock=>lock ? attempt() : undefined);
             else if (createdHere.has(id)) await attempt();
           }
+          function needsSharedResume() {
+            if (module) return false;
+            try {
+              if (win.localStorage.getItem("chameleonjp-lab:play-start-batch-used:v2") === "1") return true;
+              for (let i=0; i<win.localStorage.length; i++) {
+                const key=win.localStorage.key(i);
+                if (key?.startsWith("chameleonjp-lab:play-start:v1:")
+                  || key?.startsWith("chameleonjp-lab:play-start-retained:v2:")
+                  || key?.startsWith("chameleonjp-lab:play-start-batch-ingress:v2:")) return true;
+              }
+            } catch { /* A browser with restricted storage should still load the game. */ }
+            return false;
+          }
           function arm() {
-            if (memory.size && win.navigator.onLine !== false)
+            if ((memory.size || needsSharedResume()) && win.navigator.onLine !== false)
               timer = win.setTimeout(flush, Math.max(1000, retryAt-now()));
           }
           function flush() {
             if (task) { followup = true; return task; }
             win.clearTimeout(timer);
             recover();
-            if (!memory.size || win.navigator.onLine === false) return;
+            if (win.navigator.onLine === false || (!memory.size && !needsSharedResume())) return;
             if (now() < retryAt) { arm(); return; }
             task = (async () => {
               module ??= await load(imports);

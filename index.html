@@ -1381,39 +1381,65 @@
                 }
                 throw new Error("Shared durable acknowledgement unavailable");
               }
+              let deferred = false;
               for (const id of memory.keys()) {
                 const handoff = async () => {
-                  try {
-                    const latest = readReceipt(win.localStorage.getItem(keyPrefix + id));
-                    if (latest) remember(id,latest);
-                    else if (observedOnDisk.has(id)) {
-                      // Another tab already transferred this durable game copy. Do
-                      // not submit stale memory with an outdated legacy-owner marker.
-                      memory.delete(id);
-                      createdHere.delete(id);
-                      observedOnDisk.delete(id);
-                      return;
-                    }
-                  } catch { report("start_storage_read_failed"); }
+                  const key = keyPrefix + id;
+                  let raw;
+                  try { raw = win.localStorage.getItem(key); } catch { report("start_storage_read_failed"); }
+                  if (raw === null && observedOnDisk.has(id)) {
+                    // We only found this copy on disk; another tab has already moved it.
+                    memory.delete(id);
+                    createdHere.delete(id);
+                    observedOnDisk.delete(id);
+                    return;
+                  }
+                  if (raw != null) {
+                    const latest = readReceipt(raw);
+                    if (memory.get(id)?.startedAt !== latest.startedAt) throw new Error("Start identity conflict");
+                    remember(id,latest);
+                  }
                   const receipt = memory.get(id);
                   if (!receipt) return;
                   const request = {id,mode:"default",startedAt:receipt.startedAt};
                   if (receipt.legacyAttempted) request.legacyOwned = true;
-                  if (await module.recordPlayStart(START_COUNT_SLUG,request) !== true)
-                    throw new Error("Shared durable acknowledgement unavailable");
-                  // Clear only this copy, after the shared code proved durable ownership.
-                  try { win.localStorage.removeItem(keyPrefix + id); }
-                  catch { report("start_storage_cleanup_failed"); }
+                  const receiver = module.recordPlayStart;
+                  const durable = receiver.durable;
+                  let offered = raw == null && typeof durable === "function"
+                    ? await durable(START_COUNT_SLUG,request)
+                    : await receiver(START_COUNT_SLUG,request);
+                  // The game's original key may exist while storage cannot fit
+                  // a second copy. Try the receiver's durable journal in that case.
+                  if (raw != null && offered !== true && typeof durable === "function") offered = await durable(START_COUNT_SLUG,request);
+                  if (offered !== true) throw new Error("Shared durable acknowledgement unavailable");
+                  if (raw != null) {
+                    try {
+                      const retained = win.localStorage.getItem(key);
+                      if (retained !== null && retained !== raw) { deferred = true; return; }
+                      if (retained === raw) win.localStorage.removeItem(key);
+                    } catch { report("start_storage_cleanup_failed"); deferred = true; return; }
+                  }
                   memory.delete(id);
                   createdHere.delete(id);
                   observedOnDisk.delete(id);
                 };
-                if (win.navigator.locks?.request)
-                  await win.navigator.locks.request(keyPrefix+id,{ifAvailable:true},lock=>lock ? handoff() : undefined);
-                else await handoff();
+                try {
+                  if (win.navigator.locks?.request)
+                    await win.navigator.locks.request(keyPrefix+id,{ifAvailable:true},lock=>lock ? handoff() : undefined);
+                  else await handoff();
+                } catch { deferred = true; }
               }
-              failures = 0;
-              retryAt = 0;
+              // Retry the preserved failures, but never block later independent IDs.
+              if (deferred) {
+                // The receiver loaded correctly. Back off only the unresolved
+                // work without re-importing the same module on every retry.
+                failures=Math.min(6,failures+1);
+                retryAt=now()+Math.min(15*60_000,15_000*2**failures);
+                report("start_handoff_deferred");
+              } else {
+                failures = 0;
+                retryAt = 0;
+              }
             })().catch(() => {
               failures=Math.min(6,failures+1);
               retryAt=now()+Math.min(15*60_000,15_000*2**failures);

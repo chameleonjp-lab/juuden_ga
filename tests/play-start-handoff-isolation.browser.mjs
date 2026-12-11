@@ -160,6 +160,11 @@ try {
  assert.deepEqual(coldRetry.early,[0,coldRetry.originalTimer,1]);
  assert.equal(coldRetry.remainingTimers,0);
  assert.deepEqual(coldRetry.calls,[{slug:'juden_ga',id:coldRetry.id,mode:'default',startedAt:t,legacyOwned:true}]);
+ await delayed.close();
+ const afterAck=await compound.newPage();
+ await afterAck.goto(origin);
+ assert.deepEqual(await restored(afterAck),[],'reopening after acknowledged recovery does not send it again');
+ assert.deepEqual(await saved(afterAck),[{startedAt:t,legacyAttempted:false}],'only the deliberately conflicting backup remains');
  await compound.close();
  console.log(engine+': a failed module import and denied LocalStorage preserve an exact IndexedDB-only start across close, reopen and two concurrent tabs.');
 }finally{await browser?.close();server.close();}

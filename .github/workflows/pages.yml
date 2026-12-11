@@ -72,8 +72,9 @@ jobs:
           set -euo pipefail
           tools="$(mktemp -d "$RUNNER_TEMP/start-receipt-test.XXXXXX")"
           npm install --prefix "$tools" --no-audit --no-fund --ignore-scripts --no-package-lock playwright@1.64.1
-          "$tools/node_modules/.bin/playwright" install --with-deps chromium
+          "$tools/node_modules/.bin/playwright" install --with-deps chromium webkit
           PLAYWRIGHT_MODULE="$tools/node_modules/playwright" node tests/play-start-handoff-isolation.browser.mjs
+          BROWSER_ENGINE=webkit PLAYWRIGHT_MODULE="$tools/node_modules/playwright" node tests/play-start-handoff-isolation.browser.mjs
           printf 'PLAYWRIGHT_MODULE=%s\n' "$tools/node_modules/playwright" >> "$GITHUB_ENV"
       - name: Build only the two public runtime files
         id: package

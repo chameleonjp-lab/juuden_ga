@@ -1248,6 +1248,70 @@
         const official = "https://chameleonjp-lab.github.io/juuden_ga/";
         const pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
         
+        // This database contains only fixed start UUIDs/timestamps. No ranking data.
+        function createBackup(host) {
+          let factory;
+          try { factory = host.indexedDB; } catch { return undefined; }
+          if (!factory) return undefined;
+          const databaseName = 'juden_ga:pre-client-start-backup:v1';
+          const storeName = 'receipts';
+          const open = (create) => new Promise((resolve, reject) => {
+            const req = factory.open(databaseName, 1);
+            let blocked = false, absent = false;
+            req.onblocked = () => { blocked = true; reject(Error('start backup blocked')); };
+            req.onerror = () => absent ? resolve(null) : reject(req.error);
+            req.onupgradeneeded = () => {
+              if (!create) { absent = true; req.transaction.abort(); return; }
+              if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
+            };
+            req.onsuccess = () => { if (blocked) req.result.close(); else resolve(req.result); };
+          });
+          async function transact(mode, apply, create = true) {
+            const db = await open(create);
+            if (!db) return [];
+            try {
+              return await new Promise((resolve, reject) => {
+                const tx = db.transaction(storeName, mode);
+                const store = tx.objectStore(storeName);
+                let value;
+                tx.onabort = () => reject(tx.error ?? Error('start backup aborted'));
+                tx.oncomplete = () => resolve(value);
+                apply(store, v => { value = v; });
+              });
+            } finally { db.close(); }
+          }
+          return {
+            put(key, raw) {
+              return transact('readwrite', store => {
+                const req = store.get(key);
+                // A duplicate or raced request never overwrites the original value.
+                req.onsuccess = () => {
+                  if (req.result === undefined) store.add(raw, key);
+                  else if (req.result !== raw) store.transaction.abort();
+                };
+              });
+            },
+            list(prefix) {
+              return transact('readonly', (store, result) => {
+                const rows = [];
+                const req = store.openCursor(host.IDBKeyRange.bound(prefix, prefix + '\uffff'));
+                req.onsuccess = () => {
+                  const c = req.result;
+                  if (!c) { result(rows); return; }
+                  rows.push({key:c.key, raw:c.value});
+                  c.continue();
+                };
+              }, false);
+            },
+            removeIfEqual(key, raw) {
+              return transact('readwrite', store => {
+                const req = store.get(key);
+                req.onsuccess = () => { if (req.result === raw) store.delete(key); };
+              });
+            },
+          };
+        }
+
         function createJuudenStartHandoff(win, {
           enabled = win.location.origin + win.location.pathname.replace(/index\.html$/, "") === official,
           now = Date.now,
@@ -1257,6 +1321,8 @@
           const memory = new Map();
           const createdHere = new Set();
           const observedOnDisk = new Set();
+          const backup = createBackup(win), backed = new Map(), writing = new Map(), conflicts = new Set();
+          let restoring;
           let module;
           let task;
           let timer;
@@ -1304,6 +1370,49 @@
               }
             } catch { report("start_storage_read_failed"); }
           }
+          function saveBackup(id, receipt) {
+            if (!backup || backed.has(id) || writing.has(id)) return;
+            const key = keyPrefix+id, raw=JSON.stringify(receipt);
+            const task=backup.put(key,raw).then(()=>backed.set(id,raw))
+              .catch(()=>report("start_backup_write_failed")).finally(()=>writing.delete(id));
+            writing.set(id,task);
+          }
+          function restoreBackup() {
+            if (!backup) return Promise.resolve();
+            if (restoring) return restoring;
+            restoring=(async()=>{
+              await Promise.all([...writing.values()]);
+              const rows=await backup.list(keyPrefix);
+              for (const {key,raw} of rows) {
+                const id=key.slice(keyPrefix.length);
+                if (!pattern.test(id)) continue;
+                try {
+                  const receipt=readReceipt(raw);
+                  if (!receipt) continue;
+                  const prior=memory.get(id);
+                  if (prior && prior.startedAt!==receipt.startedAt) {
+                    conflicts.add(id);report("start_backup_identity_conflict");continue;
+                  }
+                  const owner = prior?.legacyAttempted || receipt.legacyAttempted;
+                  memory.set(id,{startedAt:receipt.startedAt,legacyAttempted:owner === true});
+                  backed.set(id,raw);
+                } catch { report("invalid_start_retained"); }
+              }
+              // If another tab completed the same fallback handoff, do not recover
+              // a stale in-memory copy unless we still have a local receipt.
+              const present=new Set(rows.map(x=>x.key));
+              for(const id of backed.keys()) {
+                if(present.has(keyPrefix+id)||writing.has(id))continue;
+                try {
+                  if(win.localStorage.getItem(keyPrefix+id)===null){
+                    memory.delete(id);createdHere.delete(id);observedOnDisk.delete(id);
+                  }
+                  backed.delete(id);
+                }catch{report("start_storage_read_failed");}
+              }
+            })().catch(()=>report("start_backup_read_failed")).finally(()=>{restoring=undefined;});
+            return restoring;
+          }
           function record(existing) {
             let id = existing;
             try { if (!id) id = win.crypto.randomUUID(); } catch {}
@@ -1319,7 +1428,7 @@
               const receipt = {startedAt:now(), legacyAttempted:false};
               createdHere.add(id);
               memory.set(id,receipt);
-              persist(id,receipt);
+              if(!persist(id,receipt))saveBackup(id,receipt);
             }
             void flush();
           }
@@ -1358,14 +1467,18 @@
             return false;
           }
           function arm() {
-            if ((memory.size || needsSharedResume()) && win.navigator.onLine !== false)
+            if (([...memory.keys()].some(id=>!conflicts.has(id)) || needsSharedResume()) && win.navigator.onLine !== false)
               timer = win.setTimeout(flush, Math.max(1000, retryAt-now()));
           }
           function flush() {
+            if (backup && !task) return restoreBackup().then(flushRecovered);
+            return flushRecovered();
+          }
+          function flushRecovered() {
             if (task) { followup = true; return task; }
             win.clearTimeout(timer);
             recover();
-            if (win.navigator.onLine === false || (!memory.size && !needsSharedResume())) return;
+            if (win.navigator.onLine === false || (![...memory.keys()].some(id=>!conflicts.has(id)) && !needsSharedResume())) return;
             if (now() < retryAt) { arm(); return; }
             task = (async () => {
               module ??= await load(imports);
@@ -1376,6 +1489,7 @@
                 if (module.recordPlayStart.length < 2)
                   throw new Error("Shared stable UUID support unavailable");
                 for (const id of memory.keys()) {
+                  if(backed.has(id)||conflicts.has(id))continue;
                   try { await legacyOnce(module,id); }
                   catch { report("legacy_handoff_deferred"); }
                 }
@@ -1383,11 +1497,24 @@
               }
               let deferred = false;
               for (const id of memory.keys()) {
+                if(conflicts.has(id))continue;
                 const handoff = async () => {
                   const key = keyPrefix + id;
+                  let backupRaw=backed.get(id);
                   let raw;
                   try { raw = win.localStorage.getItem(key); } catch { report("start_storage_read_failed"); }
-                  if (raw === null && observedOnDisk.has(id)) {
+                  if (backupRaw!==undefined) {
+                    // Check again inside the lock: another tab may have acknowledged
+                    // its snapshot while this tab was still opening the shared module.
+                    const fresh=(await backup.list(key)).find(item=>item.key===key);
+                    if(!fresh){
+                      backed.delete(id);backupRaw=undefined;
+                      if(raw==null){memory.delete(id);createdHere.delete(id);observedOnDisk.delete(id);return;}
+                    }else if(fresh.raw!==backupRaw){
+                      conflicts.add(id);report("start_backup_identity_conflict");return;
+                    }
+                  }
+                  if (raw === null && observedOnDisk.has(id) && backupRaw===undefined) {
                     // We only found this copy on disk; another tab has already moved it.
                     memory.delete(id);
                     createdHere.delete(id);
@@ -1396,16 +1523,17 @@
                   }
                   if (raw != null) {
                     const latest = readReceipt(raw);
-                    if (memory.get(id)?.startedAt !== latest.startedAt) throw new Error("Start identity conflict");
+                    if (memory.get(id)?.startedAt !== latest.startedAt) {conflicts.add(id);report("start_backup_identity_conflict");return;}
                     remember(id,latest);
                   }
                   const receipt = memory.get(id);
                   if (!receipt) return;
                   const request = {id,mode:"default",startedAt:receipt.startedAt};
-                  if (receipt.legacyAttempted) request.legacyOwned = true;
+                  if (receipt.legacyAttempted || backupRaw!==undefined) request.legacyOwned = true;
                   const receiver = module.recordPlayStart;
                   const durable = receiver.durable;
-                  let offered = raw == null && typeof durable === "function"
+                  if(backupRaw!==undefined&&raw==null&&typeof durable!=="function")throw new Error("Shared backup transfer unavailable");
+                  let offered = (raw == null || backupRaw!==undefined) && typeof durable === "function"
                     ? await durable(START_COUNT_SLUG,request)
                     : await receiver(START_COUNT_SLUG,request);
                   // The game's original key may exist while storage cannot fit
@@ -1418,6 +1546,10 @@
                       if (retained !== null && retained !== raw) { deferred = true; return; }
                       if (retained === raw) win.localStorage.removeItem(key);
                     } catch { report("start_storage_cleanup_failed"); deferred = true; return; }
+                  }
+                  if(backupRaw!==undefined){
+                    try{await backup.removeIfEqual(key,backupRaw);backed.delete(id);}
+                    catch{report("start_backup_cleanup_failed");deferred=true;return;}
                   }
                   memory.delete(id);
                   createdHere.delete(id);
@@ -1461,6 +1593,7 @@
           void flush();
           return {record, flush};
         }
+
         return createJuudenStartHandoff(win);
       }
 

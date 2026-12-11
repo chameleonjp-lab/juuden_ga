@@ -14,7 +14,8 @@ const server=createServer((_req,res)=>res.writeHead(200,{'content-type':'text/ht
  ${impl}
  window.make=function(write,io={}){
    const host={navigator,localStorage,crypto,dispatchEvent:event=>dispatchEvent(event),
-     addEventListener(){},setTimeout(){return 1},clearTimeout(){},...io.host};
+     addEventListener(){},setTimeout(){return 1},clearTimeout(){}};
+   Object.defineProperties(host,Object.getOwnPropertyDescriptors(io.host??{}));
    return createJuudenStartHandoff(host,{enabled:true,now:()=>${t},load:io.load??(async()=>({PLAY_START_DURABLE_HANDOFF:1,recordPlayStart:write})), ...io.clock});
  };
  </script>`));
@@ -122,6 +123,43 @@ try {
  assert.deepEqual(await restored(sibling),[],'conflicting durable copies must not send');
  assert.deepEqual(await saved(reload),[{startedAt:t,legacyAttempted:false}]);
  assert.deepEqual(await reload.evaluate(key=>JSON.parse(localStorage.getItem(key)),key),{startedAt:t+3000,legacyAttempted:false});
+ const delayed=await compound.newPage();
+ await delayed.goto(origin);
+ const coldRetry=await delayed.evaluate(async({key,t,backupDb})=>{
+   const coldKey=key.replace(key.split(':').at(-1),'44444444-4444-4444-8444-444444444444');
+   const id=coldKey.split(':').at(-1);
+   await new Promise((resolve,reject)=>{
+     const open=indexedDB.open(backupDb,1);
+     open.onerror=()=>reject(open.error);
+     open.onsuccess=()=>{
+       const db=open.result, tx=db.transaction('receipts','readwrite');
+       tx.oncomplete=()=>{db.close();resolve();};tx.onabort=()=>{db.close();reject(tx.error);};
+       tx.objectStore('receipts').put(JSON.stringify({startedAt:t,legacyAttempted:true}),coldKey);
+     };
+   });
+   let denied=true, time=t+5000, n=0;
+   const calls=[], timers=new Map();
+   const receiver=Object.assign(()=>false,{durable:async(slug,record)=>{calls.push({slug,...record});return true;}});
+   const host={IDBKeyRange,setTimeout(fn,delay){timers.set(++n,{fn,delay});return n;},clearTimeout(id){timers.delete(id);}};
+   Object.defineProperty(host,'indexedDB',{enumerable:true,get(){return window.getColdIndexedDB();}});
+   window.getColdIndexedDB=()=>{if(denied)throw new DOMException('temporary denial','SecurityError');return indexedDB;};
+   const client=make(receiver,{host,clock:{now:()=>time}});
+   await client.flush();
+   const before=calls.slice(), arms=[...timers.values()].map(x=>x.delay);
+   const originalTimer=[...timers.keys()][0];
+   denied=false; time+=29999;
+   for (let i=0;i<8;i++) await client.flush();
+   const early=[calls.length,[...timers.keys()][0],timers.size];
+   time+=1;
+   for(const [k,{fn}] of [...timers]){timers.delete(k);await fn();}
+   await client.flush();
+   return {id,before,arms,calls,early,originalTimer,remainingTimers:timers.size};
+ },{key,backupDb,t});
+ assert.deepEqual(coldRetry.before,[]);
+ assert.deepEqual(coldRetry.arms,[30000]);
+ assert.deepEqual(coldRetry.early,[0,coldRetry.originalTimer,1]);
+ assert.equal(coldRetry.remainingTimers,0);
+ assert.deepEqual(coldRetry.calls,[{slug:'juden_ga',id:coldRetry.id,mode:'default',startedAt:t,legacyOwned:true}]);
  await compound.close();
  console.log(engine+': a failed module import and denied LocalStorage preserve an exact IndexedDB-only start across close, reopen and two concurrent tabs.');
 }finally{await browser?.close();server.close();}

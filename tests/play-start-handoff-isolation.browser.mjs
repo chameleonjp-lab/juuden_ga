@@ -166,5 +166,25 @@ try {
  assert.deepEqual(await restored(afterAck),[],'reopening after acknowledged recovery does not send it again');
  assert.deepEqual(await saved(afterAck),[{startedAt:t,legacyAttempted:false}],'only the deliberately conflicting backup remains');
  await compound.close();
+ const offline=await ctx.newPage();await offline.goto(origin);
+ const retained=await offline.evaluate(({b,second,t})=>{
+  let writable=false,n=0,loads=0;
+  const wake=new Map();
+  const host={navigator:{onLine:false},indexedDB:{open(){return {};}},
+   get localStorage(){if(!writable)throw Error('fixture denied');return localStorage;},
+   setTimeout(fn){wake.set(++n,fn);return n;},clearTimeout(k){wake.delete(k);}};
+  const q=make(()=>{throw Error('external transfer');},{host,load:async()=>{loads++;throw Error('offline');}});
+  q.record(b);
+  const before=localStorage.getItem(second);
+  if(wake.size!==1)throw Error('independent retry did not arm');
+  writable=true;
+  for(const [k,fn] of [...wake]){wake.delete(k);fn();}
+  return {before,after:JSON.parse(localStorage.getItem(second)),loads,wakes:wake.size};
+ },{b,second,t});
+ assert.deepEqual(retained,{before:null,after:{startedAt:t,legacyAttempted:false},loads:0,wakes:0});
+ await offline.close();
+ const reopened=await ctx.newPage();await reopened.goto(origin);
+ assert.deepEqual(await reopened.evaluate(key=>JSON.parse(localStorage.getItem(key)),second),retained.after);
+ await reopened.close();
  console.log(engine+': a failed module import and denied LocalStorage preserve an exact IndexedDB-only start across close, reopen and two concurrent tabs.');
 }finally{await browser?.close();server.close();}

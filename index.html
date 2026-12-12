@@ -1321,7 +1321,8 @@
           const memory = new Map();
           const createdHere = new Set();
           const observedOnDisk = new Set();
-          const backup = createBackup(win), backed = new Map(), writing = new Map(), conflicts = new Set();
+          const backup = createBackup(win), backed = new Map(), writing = new Map(), conflicts = new Set(), volatile = new Set();
+          let storageTimer, storageDelay = 1000;
           let restoring;
           let restoreTimer, restoreAt;
           let module;
@@ -1374,11 +1375,41 @@
           function saveBackup(id, receipt) {
             if (!backup || backed.has(id) || writing.has(id)) return;
             const key = keyPrefix+id, raw=JSON.stringify(receipt);
-            const task=backup.put(key,raw).then(()=>backed.set(id,raw))
-              .catch(()=>report("start_backup_write_failed")).finally(()=>writing.delete(id));
+            const task=backup.put(key,raw).then(()=>{backed.set(id,raw);volatile.delete(id);})
+              .catch(()=>report("start_backup_write_failed")).finally(()=>{writing.delete(id);armStorage();});
             writing.set(id,task);
           }
-          function restoreBackup() {
+          function armStorage() {
+            if (!volatile.size) {
+              if(storageTimer!==undefined)win.clearTimeout(storageTimer);
+              storageTimer=undefined;storageDelay=1000;
+            } else if(storageTimer===undefined) {
+              storageTimer=win.setTimeout(()=>{
+                storageTimer=undefined;storageDelay=Math.min(60000,storageDelay*2);void flush();
+              },storageDelay);
+            }
+          }
+          function restoreVolatile(allowBackup=true) {
+            for (const id of volatile) {
+              if (backed.has(id)||observedOnDisk.has(id)||!memory.has(id)||conflicts.has(id)) {volatile.delete(id);continue;}
+              const receipt=memory.get(id);
+              try {
+                const raw=win.localStorage.getItem(keyPrefix+id);
+                let prior;
+                try {prior=readReceipt(raw);} catch {
+                  conflicts.add(id);volatile.delete(id);report("invalid_start_retained");continue;
+                }
+                if(prior&&prior.startedAt!==receipt.startedAt) {
+                  conflicts.add(id);volatile.delete(id);report("start_backup_identity_conflict");continue;
+                }
+                if(prior)remember(id,prior);
+                if(prior||persist(id,receipt)){volatile.delete(id);continue;}
+              } catch {}
+              if(allowBackup)saveBackup(id,receipt);
+            }
+            armStorage();
+          }
+                function restoreBackup() {
             if (!backup) return Promise.resolve();
             if (restoring) return restoring;
             restoring=(async()=>{
@@ -1430,7 +1461,7 @@
               const receipt = {startedAt:now(), legacyAttempted:false};
               createdHere.add(id);
               memory.set(id,receipt);
-              if(!persist(id,receipt))saveBackup(id,receipt);
+              if(!persist(id,receipt)){volatile.add(id);saveBackup(id,receipt);armStorage();}
             }
             void flush();
           }
@@ -1473,6 +1504,7 @@
               timer = win.setTimeout(flush, Math.max(1000, retryAt-now()));
           }
           function flush() {
+            if(!task)restoreVolatile();
             if (task) return flushRecovered();
             if (restoreAt !== undefined && now() < restoreAt) return;
             return restoreBackup().then(ok => {
@@ -1569,7 +1601,13 @@
                     try{await backup.removeIfEqual(key,backupRaw);backed.delete(id);}
                     catch{report("start_backup_cleanup_failed");deferred=true;return;}
                   }
+                  if(raw==null) {
+                    try {
+                      if(win.localStorage.getItem(key)===JSON.stringify(receipt))win.localStorage.removeItem(key);
+                    } catch { deferred=true;return; }
+                  }
                   memory.delete(id);
+                  volatile.delete(id);
                   createdHere.delete(id);
                   observedOnDisk.delete(id);
                 };
@@ -1600,6 +1638,7 @@
               report("start_handoff_deferred");
             }).finally(() => {
               task=undefined;
+              armStorage();
               if (followup) { followup=false; void flush(); }
               else arm();
             });
@@ -1607,7 +1646,7 @@
           }
           win.addEventListener("online", flush);
           win.addEventListener("pageshow", flush);
-          win.addEventListener("pagehide", flush);
+          win.addEventListener("pagehide", ()=>{restoreVolatile(false);void flush();});
           void flush();
           return {record, flush};
         }

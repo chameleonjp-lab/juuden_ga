@@ -74,3 +74,17 @@ test('reopening does not recreate a saved start transferred while a different ta
  assert.equal(sent,0);
  assert.equal(f.rows.has(prefix+a),false);
 });
+
+for(const kind of ['timer','pagehide','indexeddb request in flight'])test('local save recovers while offline: '+kind,()=>{
+ const rows=new Map(),callbacks=new Map(),listeners=new Map();let writable=false,k=0,loads=0,current=at+981;
+ const win={navigator:{onLine:false},indexedDB:kind.startsWith('indexeddb')?{open:()=>({})}:undefined,
+  get localStorage(){if(!writable)throw Error('temporarily unavailable');return {get length(){return rows.size},key:i=>[...rows.keys()][i],getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,v)};},
+  addEventListener:(event,fn)=>listeners.set(event,fn),dispatchEvent(){},
+  setTimeout(fn){callbacks.set(++k,fn);return k;},clearTimeout:n=>callbacks.delete(n)};
+ const queue=expose(win,{enabled:true,now:()=>current,load:async()=>{loads++;throw Error('offline');}});
+ queue.record(a);assert.equal(rows.size,0);
+ writable=true;current+=2000;
+ if(kind==='pagehide')listeners.get('pagehide')();
+ else for(const [n,fn] of [...callbacks]){callbacks.delete(n);fn();}
+ assert.equal(rows.get(prefix+a),raw(981));assert.equal(callbacks.size,0);assert.equal(loads,0);
+});

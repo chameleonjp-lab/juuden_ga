@@ -1213,9 +1213,29 @@
       }
 
       let playCountdownEpoch = 0;
+      let away = false, deferredCountdown = null;
+      function resumeCountdown() {
+        if (away || document.hidden || !deferredCountdown) return;
+        const resume = deferredCountdown;
+        deferredCountdown = null;
+        resume();
+      }
+      window.addEventListener("pagehide", () => { away = true; });
+      window.addEventListener("pageshow", () => { away = false; resumeCountdown(); });
+      document.addEventListener("visibilitychange", resumeCountdown);
 
       function beginCountdown() {
         const epoch = ++playCountdownEpoch;
+        deferredCountdown = null;
+        // Defer only the pre-play step. Never restart an active match on resume.
+        function schedule(step) {
+          function run() {
+            if (epoch !== playCountdownEpoch || !countdownScreen.classList.contains("active")) return;
+            if (away || document.hidden) { deferredCountdown = run; return; }
+            step();
+          }
+          setTimer(run, 1000);
+        }
         clearTimer();
         currentResult = null;
         scoreSubmitted = false;
@@ -1230,15 +1250,13 @@
           index += 1;
           if (index < counts.length) {
             countdownNumber.textContent = counts[index];
-            setTimer(tick, 1000);
+            schedule(tick);
             return;
           }
-          setTimer(() => {
-            if (epoch === playCountdownEpoch) startGame();
-          }, 1000);
+          schedule(startGame);
         };
 
-        setTimer(tick, 1000);
+        schedule(tick);
       }
 
       function createPlayStartHandoffForGame(win) {

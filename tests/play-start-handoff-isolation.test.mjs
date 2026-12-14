@@ -88,3 +88,42 @@ for(const kind of ['timer','pagehide','indexeddb request in flight'])test('local
  else for(const [n,fn] of [...callbacks]){callbacks.delete(n);fn();}
  assert.equal(rows.get(prefix+a),raw(981));assert.equal(callbacks.size,0);assert.equal(loads,0);
 });
+
+function playableWindow(){
+  const part=(from,to)=>{
+    const a=html.indexOf(from),b=html.indexOf(to,a+1);
+    assert.ok(a>=0&&b>a,from);return html.slice(a,b);
+  };
+  const events={},starts=[],noop=()=>{};
+  let screen='home',pending=null;
+  const host={document:{hidden:false,addEventListener:(k,f)=>events[k]=f},
+    window:{addEventListener:(k,f)=>events[k]=f},countdownScreen:{classList:{contains:()=>screen==='countdown'}},
+    setTimer:fn=>pending=fn,clearTimer:()=>pending=null,showScreen:s=>screen=s,
+    clearOnlineDisplays:noop,setResultButtonsVisible:noop,renderGame:noop,chooseMasterCard:noop,
+    countdownNumber:{},resultAA:{},messageBox:{},t:noop,
+    playStartHandoff:{record:()=>starts.push(screen)}};
+  const api=vm.runInNewContext('let state,cardId,currentResult,scoreSubmitted;\n'+
+    part('function createCard(', 'function randomInt(')+
+    part('let playCountdownEpoch','function createPlayStartHandoffForGame')+
+    part('function startGame()', 'function chooseMasterCard()')+
+    '\n({beginCountdown,prepareTurn})',host);
+  return {starts,...api,fire(n=1){while(n--){const f=pending;pending=null;assert.ok(f);f()}},
+    emit:k=>events[k]?.(),hide(v){host.document.hidden=v;events.visibilitychange?.()},
+    leave(){screen='home';pending=null},get label(){return host.countdownNumber.textContent}};
+}
+
+test('final countdown tick while hidden waits for a visible hand, once only',()=>{
+  const w=playableWindow();w.beginCountdown();w.fire(3);w.hide(true);w.fire();
+  assert.deepEqual(w.starts,[]);w.emit('pageshow');assert.deepEqual(w.starts,[]);
+  w.hide(false);w.hide(false);w.emit('pageshow');w.prepareTurn();
+  assert.deepEqual(w.starts,['game']);
+});
+
+test('pagehide preserves the next countdown label and an old replay cannot start a new one',()=>{
+  const w=playableWindow();w.beginCountdown();w.emit('pagehide');w.fire();
+  assert.equal(w.label,'3');w.hide(false);assert.equal(w.label,'3');
+  w.emit('pageshow');assert.equal(w.label,'2');w.fire(2);w.hide(true);w.fire();
+  w.leave();w.beginCountdown();w.hide(false);w.emit('pageshow');assert.deepEqual(w.starts,[]);
+  w.fire(4);assert.deepEqual(w.starts,['game']);w.beginCountdown();w.fire(4);
+  assert.deepEqual(w.starts,['game','game']);
+});
